@@ -5,7 +5,7 @@ import shap
 import matplotlib.pyplot as plt
 
 from src.data_loader import load_clean_train
-from src.features import split_xy
+from src.features import get_split
 from src.utils import MODELS_DIR, load_joblib
 
 
@@ -29,7 +29,8 @@ def _extract_class1_shap_values(shap_values):
 
 def main(top_n: int = 15, sample_size: int = 12000):
     df = load_clean_train("data/clean_train.csv")
-    X, _ = split_xy(df, target_col="isFraud")
+    # Explain on the held-out test period, not on rows the model was trained on
+    X, _ = get_split(df, "test", target_col="isFraud")
     X = X.astype("float32")
 
     model = load_joblib(MODELS_DIR / "best_model.joblib")

@@ -1,6 +1,14 @@
 {
   "rows": 590540,
-  "cols": 732,
-  "output": "D:\\Projects\\clone\\Fraud-Detection\\data\\clean_train.csv",
-  "artifacts": "D:\\Projects\\clone\\Fraud-Detection\\models\\preprocess_artifacts.joblib"
+  "cols": 733,
+  "split_counts": {
+    "train": 413378,
+    "test": 118108,
+    "valid": 59054
+  },
+  "fit_on": "train",
+  "n_features": 729,
+  "dropped_cols": 12,
+  "output": "clean_train.csv",
+  "artifacts": "preprocess_artifacts.joblib"
 }

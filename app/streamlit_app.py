@@ -1,12 +1,12 @@
 import sys
 import json
-import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
+from sklearn.metrics import average_precision_score, roc_auc_score
 
 # ---- Make repo root importable ----
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 
 from src.utils import load_joblib, MODELS_DIR
 from src.data_loader import load_clean_train
-from src.features import split_xy
+from src.features import get_split
 
 
 # =========================================================
@@ -23,18 +23,21 @@ from src.features import split_xy
 # =========================================================
 st.set_page_config(page_title="Fraud Detection Demo", layout="wide")
 st.title("💳 Fraud Detection Demo")
-st.caption("Cost-sensitive operating point: FN=25, FP=1")
 
 
 # =========================================================
 # Paths / constants
 # =========================================================
-INFO_PATH    = MODELS_DIR / "best_model_info.json"
-METRICS_PATH = MODELS_DIR / "metrics.json"
-MODEL_PATH   = MODELS_DIR / "best_model.joblib"
+INFO_PATH       = MODELS_DIR / "best_model_info.json"
+METRICS_PATH    = MODELS_DIR / "metrics.json"
+BEST_MODEL_PATH = MODELS_DIR / "best_model.joblib"
 
-FN_COST = 25
-FP_COST = 1
+MODEL_LABELS = {
+    "lr":   "Logistic Regression",
+    "rf":   "Random Forest",
+    "lgbm": "LightGBM",
+    "xgb":  "XGBoost",
+}
 
 KEY_FIELDS_CANDIDATES = [
     "TransactionAmt", "hour", "is_high_amt", "card4_freq", "P_emaildomain_freq"
@@ -42,64 +45,39 @@ KEY_FIELDS_CANDIDATES = [
 
 
 # =========================================================
-# Utility: robust numeric coercion
+# Utility: one input field as a float, falling back to the median
 # =========================================================
-_num_pattern = re.compile(r'[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?')
-
-def parse_numeric_like(v):
-    if v is None:
-        return np.nan
-    if isinstance(v, (int, float, np.integer, np.floating)):
-        return float(v)
-    s = str(v).strip()
-    if s == "":
-        return np.nan
-    s_clean = s.replace("[", " ").replace("]", " ").replace(",", " ").strip()
-    m = _num_pattern.search(s_clean)
-    if m:
-        try:
-            return float(m.group(0))
-        except Exception:
-            return np.nan
-    return np.nan
-
-
-def coerce_df_numeric(df: pd.DataFrame, fallback_medians: pd.Series) -> pd.DataFrame:
-    out = df.copy()
-    for c in out.columns:
-        out[c] = out[c].map(parse_numeric_like)
-    out = out.astype("float32")
-    out = out.fillna(fallback_medians)
-    return out
+def field_value(row: dict, k: str) -> float:
+    try:
+        v = float(row.get(k, np.nan))
+    except (TypeError, ValueError):
+        v = np.nan
+    return float(feature_medians.get(k, 0.0)) if np.isnan(v) else v
 
 
 # =========================================================
 # Cached helpers
 # =========================================================
-@st.cache_resource
-def get_model():
-    if not MODEL_PATH.exists():
-        return None
-    return load_joblib(MODEL_PATH)
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
-@st.cache_data
-def get_info_metrics():
-    info = {}
-    metrics = {}
-    if INFO_PATH.exists():
-        info = json.loads(INFO_PATH.read_text())
-    if METRICS_PATH.exists():
-        metrics = json.loads(METRICS_PATH.read_text())
-    return info, metrics
+def find_models(best: str, trained: list) -> dict:
+    """Model name -> joblib path for every model saved by src.train, best first."""
+    found = {}
+    for name in [best] + [n for n in trained if n != best]:
+        p = MODELS_DIR / f"model_{name}.joblib"
+        if not p.exists() and name == best:
+            p = BEST_MODEL_PATH  # artifacts from before per-model files were saved
+        if p.exists():
+            found[name] = p
+    return found
 
 
-@st.cache_data
-def get_eval_pool():
-    df = load_clean_train("data/clean_train.csv")
-    X, y = split_xy(df, target_col="isFraud")
-    cut  = int(0.8 * len(X))
-    return X.iloc[cut:].copy(), y.iloc[cut:].copy()
+# mtime is part of the cache key so a retrained model file is picked up without a restart
+@st.cache_resource(show_spinner="Loading model…")
+def get_model(path: str, mtime: float):
+    return load_joblib(Path(path))
 
 
 def predict_proba_df(model, X_df: pd.DataFrame) -> np.ndarray:
@@ -110,42 +88,35 @@ def predict_proba_df(model, X_df: pd.DataFrame) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-s))
 
 
-@st.cache_data
-def get_ranked_samples_and_probs():
+@st.cache_resource(show_spinner="Loading the held-out test split (first run only)…")
+def load_holdout():
+    """Load the test split once per server process.
+
+    cache_resource hands every rerun the same objects instead of a pickled
+    copy (cache_data would copy ~350 MB on each call), so treat them as
+    read-only. load_clean_train already reads every feature as float32, so
+    no per-cell parsing is needed.
+    Returns: X_te, labels, medians
     """
-    Coerces the eval pool at source so no downstream code ever sees
-    object-dtype strings like '[5E-1]'.
-    Returns: fraud_pool, legit_pool, all_probs, all_labels, X_clean
-    """
-    model       = get_model()
-    X_te, y_te  = get_eval_pool()
-    feature_cols = X_te.columns.tolist()
+    X_te, y_te = get_split(load_clean_train("data/clean_train.csv"), "test", target_col="isFraud")
+    return X_te, y_te.to_numpy(), X_te.median().fillna(0.0).astype("float32")
 
-    medians_tmp = (
-        X_te.apply(lambda col: col.map(parse_numeric_like))
-        .median()
-        .reindex(feature_cols)
-        .fillna(0.0)
-        .astype("float32")
-    )
-    X_clean = coerce_df_numeric(X_te, medians_tmp)
 
-    probs = predict_proba_df(model, X_clean)
-    tmp   = X_clean.copy()
-    tmp["_prob"] = probs
-    tmp["_y"]    = y_te.values
-
-    fraud_pool = (
-        tmp[tmp["_y"] == 1]
-        .sort_values("_prob", ascending=False)
-        .drop(columns=["_prob", "_y"])
-    )
-    legit_pool = (
-        tmp[tmp["_y"] == 0]
-        .sort_values("_prob", ascending=True)
-        .drop(columns=["_prob", "_y"])
-    )
-    return fraud_pool, legit_pool, probs, y_te.values, X_clean
+@st.cache_resource(show_spinner="Scoring the test split with this model…")
+def score_holdout(path: str, mtime: float) -> dict:
+    """Test-split probabilities, ranking metrics and sample order for one model file."""
+    X_te, labels, _ = load_holdout()
+    probs = predict_proba_df(get_model(path, mtime), X_te)
+    fraud_idx = np.flatnonzero(labels == 1)
+    legit_idx = np.flatnonzero(labels == 0)
+    return {
+        "probs":   probs,
+        "pr_auc":  float(average_precision_score(labels, probs)),
+        "roc_auc": float(roc_auc_score(labels, probs)),
+        # Row positions for the sample buttons, most confidently classified first
+        "fraud_order": fraud_idx[np.argsort(-probs[fraud_idx], kind="stable")],
+        "legit_order": legit_idx[np.argsort(probs[legit_idx], kind="stable")],
+    }
 
 
 def render_gauge(prob: float, threshold: float):
@@ -175,67 +146,109 @@ def render_gauge(prob: float, threshold: float):
 # =========================================================
 # Load model / artifacts
 # =========================================================
-model = get_model()
-if model is None:
-    st.error("Model not found at models/best_model.joblib — train first.")
+info    = read_json(INFO_PATH)
+metrics = read_json(METRICS_PATH)
+best_model_name = info.get("best_model", "best")
+threshold_mode  = info.get("threshold_mode", "cost")
+FN_COST = float(info.get("fn_cost", 25))
+FP_COST = float(info.get("fp_cost", 1))
+
+st.caption(f"Cost-sensitive operating point: FN={FN_COST:g}, FP={FP_COST:g}")
+
+model_paths = find_models(best_model_name, list(metrics.get("models", {})))
+if not model_paths:
+    st.error("No trained model found in models/ — run `python -m src.train` first.")
     st.stop()
 
-info, metrics   = get_info_metrics()
-best_model_name = info.get("best_model", "N/A")
-threshold       = float(info.get("best_threshold", 0.293))
-threshold_mode  = info.get("threshold_mode", "cost")
 
-X_te_ref, _     = get_eval_pool()
-feature_order   = X_te_ref.columns.tolist()
-feature_medians = (
-    X_te_ref.apply(lambda col: col.map(parse_numeric_like))
-    .median()
-    .reindex(feature_order)
-    .fillna(0.0)
-    .astype("float32")
-)
+def tuned_threshold(name: str) -> float:
+    """Threshold src.train picked for this model on the validation split."""
+    m = metrics.get("models", {}).get(name, {})
+    if "selected_threshold" in m:
+        return float(m["selected_threshold"])
+    if name == best_model_name and "best_threshold" in info:
+        return float(info["best_threshold"])
+    return 0.5
+
+
+def _set_threshold(key: str, value: float):
+    st.session_state[key] = value
+
+
+# =========================================================
+# Sidebar: model + threshold
+# =========================================================
+with st.sidebar:
+    st.header("Model")
+    model_name = st.selectbox(
+        "Model",
+        list(model_paths),
+        format_func=lambda n: MODEL_LABELS.get(n, n) + ("  ★ best" if n == best_model_name else ""),
+        help="★ = highest PR-AUC on the validation split. Run `python -m src.train` to add missing models.",
+    )
+    tuned = tuned_threshold(model_name)
+
+    # One slider state per model, starting at that model's tuned threshold
+    thr_key = f"threshold_{model_name}"
+    if thr_key not in st.session_state:
+        st.session_state[thr_key] = tuned
+    threshold = st.slider(
+        "Decision threshold", 0.0, 1.0, step=0.001, format="%.3f", key=thr_key,
+        help="Transactions scoring at or above this are flagged as fraud.",
+    )
+    st.button(
+        f"Reset to tuned ({tuned:.3f})", on_click=_set_threshold, args=(thr_key, tuned),
+        disabled=abs(threshold - tuned) < 1e-9, use_container_width=True,
+    )
+    st.caption(f"Tuned on validation · {threshold_mode} mode · FN={FN_COST:g}, FP={FP_COST:g}")
+
+
+# =========================================================
+# Load data / score with the selected model
+# =========================================================
+model_path  = model_paths[model_name]
+model_mtime = model_path.stat().st_mtime
+model       = get_model(str(model_path), model_mtime)
+scores      = score_holdout(str(model_path), model_mtime)
+
+X_te, all_labels, feature_medians = load_holdout()
+all_probs   = scores["probs"]
+fraud_order = scores["fraud_order"]
+legit_order = scores["legit_order"]
+feature_order = X_te.columns.tolist()
 
 key_fields = [k for k in KEY_FIELDS_CANDIDATES if k in feature_order]
 
-fraud_pool, legit_pool, all_probs, all_labels, X_clean = get_ranked_samples_and_probs()
+flagged = all_probs >= threshold
+tp = int((flagged & (all_labels == 1)).sum())
+fp = int((flagged & (all_labels == 0)).sum())
+fn = int((~flagged & (all_labels == 1)).sum())
 
-
-# =========================================================
-# Sidebar
-# =========================================================
 with st.sidebar:
-    st.header("Model Info")
-    st.metric("Best Model", str(best_model_name))
-    st.metric("Threshold",  f"{threshold:.3f}")
-    st.caption(f"Threshold mode: {threshold_mode}")
-    st.caption(f"Cost policy: FN={FN_COST}, FP={FP_COST}")
+    st.divider()
+    st.caption("Held-out test split · recall and precision at the threshold above")
+    st.metric("PR-AUC",              f"{scores['pr_auc']:.3f}")
+    st.metric("ROC-AUC",             f"{scores['roc_auc']:.3f}")
+    st.metric("Recall (Class 1)",    f"{tp / max(tp + fn, 1):.3f}")
+    st.metric("Precision (Class 1)", f"{tp / max(tp + fp, 1):.3f}")
 
-    mm = metrics.get("models", {}).get(best_model_name, {})
-    sm = mm.get("selected_metrics", {})
-    if sm:
-        st.metric("PR-AUC",              f"{sm.get('pr_auc',    np.nan):.3f}")
-        st.metric("ROC-AUC",             f"{sm.get('roc_auc',   np.nan):.3f}")
-        st.metric("Recall (Class 1)",    f"{sm.get('recall',    np.nan):.3f}")
-        st.metric("Precision (Class 1)", f"{sm.get('precision', np.nan):.3f}")
-
-st.caption(f"Threshold from `best_model_info.json`: **{threshold:.3f}**")
+st.caption(
+    f"Scoring with **{MODEL_LABELS.get(model_name, model_name)}** at threshold "
+    f"**{threshold:.3f}** — change either in the sidebar."
+)
 
 
 # =========================================================
 # Session state init
 # =========================================================
 if "input_row"    not in st.session_state:
-    st.session_state.input_row = legit_pool.iloc[0].reindex(feature_order).to_dict()
+    st.session_state.input_row = X_te.iloc[legit_order[0]].to_dict()
 if "fraud_click_i"  not in st.session_state:
     st.session_state.fraud_click_i = 0
 if "legit_click_i"  not in st.session_state:
     st.session_state.legit_click_i = 0
 if "last_input_df"  not in st.session_state:
     st.session_state.last_input_df = None
-if "last_prob"      not in st.session_state:
-    st.session_state.last_prob = None
-if "last_pred"      not in st.session_state:
-    st.session_state.last_pred = None
 if "sample_label"   not in st.session_state:
     st.session_state.sample_label = None   # "fraud" | "legit" | None
 
@@ -250,13 +263,8 @@ def _load_row(new_row: dict, label: str):
     # st.number_input owns its value via key= in session_state; without this
     # injection the widget ignores input_row and keeps showing the old value.
     for k in key_fields:
-        val = parse_numeric_like(new_row.get(k, feature_medians.get(k, 0.0)))
-        if np.isnan(val):
-            val = float(feature_medians.get(k, 0.0))
-        st.session_state[f"inp_{k}"] = float(val)
+        st.session_state[f"inp_{k}"] = field_value(new_row, k)
     st.session_state.last_input_df = None
-    st.session_state.last_prob     = None
-    st.session_state.last_pred     = None
 
 
 # =========================================================
@@ -265,13 +273,13 @@ def _load_row(new_row: dict, label: str):
 b1, b2 = st.columns(2)
 
 if b1.button("✅ Load Legitimate Sample", use_container_width=True):
-    i = st.session_state.legit_click_i % max(len(legit_pool), 1)
-    _load_row(legit_pool.iloc[i].reindex(feature_order).to_dict(), "legit")
+    i = legit_order[st.session_state.legit_click_i % len(legit_order)]
+    _load_row(X_te.iloc[i].to_dict(), "legit")
     st.session_state.legit_click_i += 1
 
 if b2.button("🚨 Load Fraud Sample", use_container_width=True):
-    i = st.session_state.fraud_click_i % max(len(fraud_pool), 1)
-    _load_row(fraud_pool.iloc[i].reindex(feature_order).to_dict(), "fraud")
+    i = fraud_order[st.session_state.fraud_click_i % len(fraud_order)]
+    _load_row(X_te.iloc[i].to_dict(), "fraud")
     st.session_state.fraud_click_i += 1
 
 st.caption(
@@ -294,38 +302,36 @@ if key_fields:
     cols_ui = st.columns(min(3, len(key_fields)))
     for idx, k in enumerate(key_fields):
         with cols_ui[idx % len(cols_ui)]:
-            current = parse_numeric_like(
-                st.session_state.input_row.get(k, feature_medians.get(k, 0.0))
-            )
-            if np.isnan(current):
-                current = float(feature_medians.get(k, 0.0))
-            st.session_state.input_row[k] = st.number_input(
-                k, value=float(current), key=f"inp_{k}"
-            )
+            # Seed the widget through session state only (passing value= as well
+            # makes Streamlit warn once a sample button has written the key)
+            if f"inp_{k}" not in st.session_state:
+                st.session_state[f"inp_{k}"] = field_value(st.session_state.input_row, k)
+            st.session_state.input_row[k] = st.number_input(k, key=f"inp_{k}")
 else:
     st.info("Key engineered fields not found in feature set.")
 
-raw_input_df   = pd.DataFrame([st.session_state.input_row]).reindex(columns=feature_order)
-model_input_df = coerce_df_numeric(raw_input_df, feature_medians)
+# NaNs stay NaN, exactly as in training: boosted models route them natively and
+# the LR/RF pipelines impute train medians themselves
+model_input_df = (
+    pd.DataFrame([st.session_state.input_row])
+    .reindex(columns=feature_order)
+    .astype("float32")
+)
 
 
 # =========================================================
 # Predict
 # =========================================================
 if st.button("🔍 Predict Fraud Risk", type="primary", use_container_width=True):
-    prob = float(predict_proba_df(model, model_input_df)[0])
-    pred = int(prob >= threshold)
     st.session_state.last_input_df = model_input_df.copy()
-    st.session_state.last_prob     = prob
-    st.session_state.last_pred     = pred
 
 
 # =========================================================
-# Result
+# Result (re-scored on every rerun, so it follows the model/threshold in the sidebar)
 # =========================================================
 if st.session_state.last_input_df is not None:
-    prob = st.session_state.last_prob
-    pred = st.session_state.last_pred
+    prob = float(predict_proba_df(model, st.session_state.last_input_df)[0])
+    pred = int(prob >= threshold)
 
     render_gauge(prob, threshold)
 
@@ -400,9 +406,9 @@ with tab2:
     st.subheader("Transaction Amount: Fraud vs Legitimate")
     st.caption("Distribution of amounts (capped at 99th percentile to reduce skew).")
 
-    if "TransactionAmt" in X_clean.columns:
-        amt_fraud = X_clean.loc[all_labels == 1, "TransactionAmt"].values
-        amt_legit = X_clean.loc[all_labels == 0, "TransactionAmt"].values
+    if "TransactionAmt" in X_te.columns:
+        amt_fraud = X_te.loc[all_labels == 1, "TransactionAmt"].values
+        amt_legit = X_te.loc[all_labels == 0, "TransactionAmt"].values
         cap       = float(np.percentile(np.concatenate([amt_fraud, amt_legit]), 99))
 
         fig = go.Figure()
@@ -443,47 +449,49 @@ with tab2:
 with tab3:
     st.subheader("Threshold vs Business Cost")
     st.caption(
-        f"Total cost = FN × {FN_COST} + FP × {FP_COST}. "
-        "Lower is better. Orange dotted line = cost-optimal threshold."
+        f"Total cost = FN × {FN_COST:g} + FP × {FP_COST:g}. Lower is better. "
+        "The orange line is the cheapest threshold on this test split — for reference only; "
+        "the tuned threshold is chosen on the validation split."
     )
 
-    thresholds = np.linspace(0.05, 0.95, 200)
-    costs, precisions, recalls = [], [], []
+    # Same 0.001 grid as src.train, on a log axis: tuned thresholds range from ~0.01
+    # (boosted models without full class reweighting) to ~0.6 (logistic regression)
+    thresholds = np.round(np.arange(0.001, 1.0, 0.001), 3)
+    pos_scores = np.sort(all_probs[all_labels == 1])
+    neg_scores = np.sort(all_probs[all_labels == 0])
+    fn_arr = np.searchsorted(pos_scores, thresholds, side="left")                     # fraud below t
+    fp_arr = len(neg_scores) - np.searchsorted(neg_scores, thresholds, side="left")   # legit at/above t
+    tp_arr = len(pos_scores) - fn_arr
+    costs      = fn_arr * FN_COST + fp_arr * FP_COST
+    precisions = tp_arr / np.maximum(tp_arr + fp_arr, 1)
+    recalls    = tp_arr / max(len(pos_scores), 1)
 
-    for t in thresholds:
-        preds = (all_probs >= t).astype(int)
-        fn = int(((all_labels == 1) & (preds == 0)).sum())
-        fp = int(((all_labels == 0) & (preds == 1)).sum())
-        tp = int(((all_labels == 1) & (preds == 1)).sum())
-        costs.append(fn * FN_COST + fp * FP_COST)
-        precisions.append(tp / (tp + fp + 1e-9))
-        recalls.append(tp / (tp + fn + 1e-9))
+    optimal_t = float(thresholds[int(np.argmin(costs))])
+    min_cost  = float(costs.min())
 
-    optimal_t = thresholds[int(np.argmin(costs))]
-    min_cost  = min(costs)
+    def vline(x, y_max, name, color, dash):
+        # A plain line trace: add_vline annotations land in the wrong place on log axes
+        return go.Scatter(x=[x, x], y=[0, y_max], mode="lines", name=name,
+                          line=dict(color=color, dash=dash, width=2), hoverinfo="skip")
 
     fig_cost = go.Figure()
     fig_cost.add_trace(go.Scatter(
-        x=thresholds, y=costs, mode="lines", name="Total Cost",
+        x=thresholds, y=costs, mode="lines", name="Total cost",
         line=dict(color="royalblue", width=2),
     ))
-    fig_cost.add_vline(
-        x=threshold, line_dash="dash", line_color="black", line_width=2,
-        annotation_text=f"Current {threshold:.3f}", annotation_position="top right",
-    )
-    fig_cost.add_vline(
-        x=optimal_t, line_dash="dot", line_color="orange", line_width=2,
-        annotation_text=f"Optimal {optimal_t:.3f}", annotation_position="top left",
-    )
+    fig_cost.add_trace(vline(threshold, costs.max(), f"Current {threshold:.3f}", "gray", "dash"))
+    fig_cost.add_trace(vline(optimal_t, costs.max(), f"Optimal {optimal_t:.3f}", "orange", "dot"))
     fig_cost.update_layout(
-        xaxis_title="Decision Threshold", yaxis_title="Total Cost",
+        xaxis=dict(title="Decision Threshold (log scale)", type="log"),
+        yaxis_title="Total Cost",
+        legend=dict(orientation="h", y=1.1),
         height=360, margin=dict(t=30, b=40),
     )
     st.plotly_chart(fig_cost, use_container_width=True)
 
     ca, cb = st.columns(2)
-    ca.metric("Cost-optimal threshold", f"{optimal_t:.3f}")
-    cb.metric("Minimum total cost",     f"{min_cost:,}")
+    ca.metric("Cost-optimal threshold (test)", f"{optimal_t:.3f}")
+    cb.metric("Minimum total cost (test)",     f"{min_cost:,.0f}")
 
     # Precision / Recall tradeoff
     fig_pr = go.Figure()
@@ -495,13 +503,11 @@ with tab3:
         x=thresholds, y=recalls, mode="lines", name="Recall",
         line=dict(color="crimson", width=2),
     ))
-    fig_pr.add_vline(
-        x=threshold, line_dash="dash", line_color="black", line_width=2,
-        annotation_text=f"Current {threshold:.3f}",
-    )
+    fig_pr.add_trace(vline(threshold, 1.0, f"Current {threshold:.3f}", "gray", "dash"))
     fig_pr.update_layout(
         title="Precision & Recall vs Threshold",
-        xaxis_title="Decision Threshold", yaxis_title="Score",
+        xaxis=dict(title="Decision Threshold (log scale)", type="log"),
+        yaxis_title="Score",
         legend=dict(orientation="h", y=1.1),
         height=320, margin=dict(t=40, b=40),
     )
