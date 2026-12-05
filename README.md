@@ -57,7 +57,6 @@ What moved XGBoost from 0.514 to 0.614 test PR-AUC:
 | + early stopping on valid PR-AUC, `scale_pos_weight` chosen on valid, NaNs kept, no `TransactionDT` | 0.5590 |
 | + refit on train+valid | **0.6137** |
 
-> Earlier versions of this README reported PR-AUC 0.545 / ROC-AUC 0.915. Those numbers were optimistic: preprocessing statistics were computed on the full dataset (including the test period) and the threshold was tuned on the same split it was scored on. The numbers above are an honest out-of-time estimate.
 
 ---
 
